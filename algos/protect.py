@@ -36,6 +36,10 @@ def get_seeds(G, M, budget, **kwargs):
             options = [c for c, val in cnt2.items() if val == max_cnt2]
 
         if len(options) > 1:
+            if len(options) > 100:
+                deg_map = dict(G.degree(options))
+                options = sorted(options, key=deg_map.get, reverse=True)[:100]
+
             cnt3 = {}
             for c in options:
                 D_Tc = {v: min(D.get(c, {}).get(v, float('inf')), D_T[v]) for v in vulnerable_set}
@@ -44,6 +48,10 @@ def get_seeds(G, M, budget, **kwargs):
             options = [c for c, val in cnt3.items() if val == max_cnt3]
 
         if len(options) > 1:
+            if len(options) > 50:
+                deg_map = dict(G.degree(options))
+                options = sorted(options, key=deg_map.get, reverse=True)[:50]
+
             avg_arrival = {}
             for c in options:
                 D_Tc = {v: min(D.get(c, {}).get(v, float('inf')), D_T[v]) for v in vulnerable_set}

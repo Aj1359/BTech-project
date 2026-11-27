@@ -151,39 +151,48 @@ def _simulate_single_icm(
                     if rand_f < prob:
                         new_neg.append(v)
 
-        # Conflict resolution
-        pos_set = set(new_pos)
-        neg_set = set(new_neg)
-        conflicts = pos_set.intersection(neg_set)
-
+        # Conflict resolution without heap set allocation (Python 3.13 Numba safe)
         frontier_pos = []
         frontier_neg = []
 
-        for v in pos_set:
-            if v not in conflicts:
-                frontier_pos.append(v)
-            else:
-                if tie_mode == 0:  # truth wins
+        for v in new_pos:
+            in_neg = False
+            for u_neg in new_neg:
+                if u_neg == v:
+                    in_neg = True
+                    break
+
+            if not in_neg:
+                if state[v] == 0:
+                    state[v] = 1
+                    time_step[v] = step
                     frontier_pos.append(v)
-                elif tie_mode == 1:  # misinfo wins
-                    frontier_neg.append(v)
-                else:  # coin flip
-                    rng_state, coin = _rng_float(rng_state)
-                    if coin < 0.5:
+            else:
+                if state[v] == 0:
+                    if tie_mode == 0:  # truth wins
+                        state[v] = 1
+                        time_step[v] = step
                         frontier_pos.append(v)
-                    else:
+                    elif tie_mode == 1:  # misinfo wins
+                        state[v] = -1
+                        time_step[v] = step
                         frontier_neg.append(v)
+                    else:  # coin flip
+                        rng_state, coin = _rng_float(rng_state)
+                        if coin < 0.5:
+                            state[v] = 1
+                            time_step[v] = step
+                            frontier_pos.append(v)
+                        else:
+                            state[v] = -1
+                            time_step[v] = step
+                            frontier_neg.append(v)
 
-        for v in neg_set:
-            if v not in conflicts:
+        for v in new_neg:
+            if state[v] == 0:
+                state[v] = -1
+                time_step[v] = step
                 frontier_neg.append(v)
-
-        for v in frontier_pos:
-            state[v] = 1
-            time_step[v] = step
-        for v in frontier_neg:
-            state[v] = -1
-            time_step[v] = step
 
 @njit(parallel=True, fastmath=True)
 def _estimate_sp_numba(

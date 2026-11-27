@@ -27,14 +27,22 @@ def get_seeds(G, M, budget, **kwargs):
     
     # Pre-calculate candidate protection power per vulnerable node
     # Candidate c protects v if dist(c, v) <= dist(M, v)
-    c_protects_v = {}
-    for c in candidates:
-        c_dict = D.get(c, {})
-        protected_nodes = set()
+    c_protects_v = {c: set() for c in candidates}
+    if isinstance(D, dict) and len(D) >= len(candidates) and any(isinstance(v, dict) for v in D.values()):
+        for c in candidates:
+            c_dict = D.get(c, {})
+            for v in vulnerable_set:
+                if c_dict.get(v, float('inf')) <= D_M.get(v, float('inf')):
+                    c_protects_v[c].add(v)
+    else:
+        # Memory-safe inverted BFS: only inspects candidate nodes within D_M[v] hops
         for v in vulnerable_set:
-            if c_dict.get(v, float('inf')) <= D_M.get(v, float('inf')):
-                protected_nodes.add(v)
-        c_protects_v[c] = protected_nodes
+            cutoff_v = D_M.get(v, float('inf'))
+            if cutoff_v < float('inf'):
+                lengths = nx.single_source_shortest_path_length(G, v, cutoff=int(cutoff_v))
+                for c, d in lengths.items():
+                    if c in candidates:
+                        c_protects_v[c].add(v)
         
     protected_per_group = {g: set() for g in groups}
     

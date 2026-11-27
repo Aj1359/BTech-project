@@ -2,7 +2,15 @@ import random
 import math
 import numpy as np
 import networkx as nx
-from simulators import estimate_sp
+
+try:
+    from sim_engine import estimate_sp_engine, GraphCSR
+    def estimate_sp(G, M, T, model="ICM", pM=0.1, pT=0.1, R=100):
+        csr = GraphCSR(G)
+        raw = estimate_sp_engine(csr, set(M), set(T), model_type=model, pM=pM, pT=pT, R_runs=R, base_seed=42)
+        return {csr.idx_to_node[i]: float(raw[i]) for i in range(csr.num_nodes)}
+except Exception:
+    from simulators import estimate_sp
 
 def place_m(G, m=None, mode="highdeg", seed=42):
     """
@@ -46,25 +54,26 @@ def place_m(G, m=None, mode="highdeg", seed=42):
         current_seed = seed + attempt
         rng = random.Random(current_seed)
         M = set()
+        mode_l = str(mode).lower()
         
-        if mode in ["highdeg", "highest_degree"]:
+        if mode_l in ["highdeg", "highest_degree"]:
             degrees = dict(G.degree(pool))
             # Sort by degree, break ties with rng
             sorted_pool = sorted(pool, key=lambda x: (degrees[x], rng.random()), reverse=True)
             M = set(sorted_pool[:m])
             
-        elif mode in ["random", "Random"]:
+        elif mode_l == "random":
             M = set(rng.sample(pool, min(m, len(pool))))
             
-        elif mode in ["majority", "Majority"]:
+        elif mode_l == "majority":
             maj_pool = [v for v in pool if groups_dict[v] == largest_group]
             M = set(rng.sample(maj_pool, min(m, len(maj_pool))))
             
-        elif mode in ["minority", "Minority"]:
+        elif mode_l == "minority":
             min_pool = [v for v in pool if groups_dict[v] == smallest_group]
             M = set(rng.sample(min_pool, min(m, len(min_pool))))
             
-        elif mode == "split_prop":
+        elif mode_l == "split_prop":
             total_nodes = len(G)
             for g, cnt in group_counts.items():
                 m_g = max(1, round(m * (cnt / float(total_nodes))))
@@ -73,7 +82,7 @@ def place_m(G, m=None, mode="highdeg", seed=42):
                     M.update(rng.sample(g_pool, min(m_g, len(g_pool))))
             M = set(list(M)[:m])
             
-        elif mode in ["split_equal", "Split"]:
+        elif mode_l in ["split_equal", "split"]:
             num_groups = len(group_counts)
             per_group = max(1, m // num_groups)
             for g in group_counts:
@@ -82,12 +91,12 @@ def place_m(G, m=None, mode="highdeg", seed=42):
                     M.update(rng.sample(g_pool, min(per_group, len(g_pool))))
             M = set(list(M)[:m])
             
-        elif mode == "clustered":
+        elif mode_l == "clustered":
             r = rng.choice(pool)
             bfs_tree = nx.bfs_tree(G, r)
             M = set(list(bfs_tree.nodes())[:m])
             
-        elif mode == "dispersed":
+        elif mode_l == "dispersed":
             # Farthest point selection
             start = rng.choice(pool)
             M = {start}
