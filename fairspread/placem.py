@@ -2,15 +2,14 @@ import random
 import math
 import numpy as np
 import networkx as nx
-
 try:
-    from sim_engine import estimate_sp_engine, GraphCSR
+    from .sim_engine import estimate_sp_engine, GraphCSR
     def estimate_sp(G, M, T, model="ICM", pM=0.1, pT=0.1, R=100):
         csr = GraphCSR(G)
         raw = estimate_sp_engine(csr, set(M), set(T), model_type=model, pM=pM, pT=pT, R_runs=R, base_seed=42)
         return {csr.idx_to_node[i]: float(raw[i]) for i in range(csr.num_nodes)}
 except Exception:
-    from simulators import estimate_sp
+    from .simulators import estimate_sp
 
 def place_m(G, m=None, mode="highdeg", seed=42):
     """
