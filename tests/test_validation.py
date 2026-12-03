@@ -216,6 +216,127 @@ class TestValidationSuite(unittest.TestCase):
             self.assertTrue(all(s not in M for s in seeds_3))
             self.assertEqual(seeds_3[:2], seeds_2, f"Prefix mismatch in {algo_name}!")
 
+    def test_13_fast_bfs_matches_networkx(self):
+        """Test 13: Fast all-pairs BFS equals the networkx reference (edges into M removed), incl. directed graphs."""
+        from fairspread.sim_engine import compute_distances_bfs_nx
+        cases = [
+            (nx.path_graph(8), {0}),
+            (nx.gnp_random_graph(60, 0.05, seed=1), {0, 5, 9}),            # disconnected parts -> unreachable pairs
+            (nx.gnp_random_graph(60, 0.08, seed=2, directed=True), {3, 7}),
+            (nx.relabel_nodes(nx.karate_club_graph(), lambda v: f"n{v}"), {"n0", "n33"}),  # non-integer labels
+        ]
+        for G, M in cases:
+            D_ref, DM_ref = compute_distances_bfs_nx(G, M)
+            for lazy in (False, True):
+                D, DM = compute_distances_bfs(G, M, lazy=lazy)
+                self.assertIsInstance(D, dict)           # algorithms check isinstance(D, dict)
+                self.assertEqual(DM, DM_ref)
+                self.assertEqual(len(D), len(D_ref))
+                for c in G.nodes():
+                    self.assertEqual(D[c], D_ref.get(c, {}))
+                    self.assertEqual(D.get(c, {}), D_ref.get(c, {}))
+                self.assertEqual(D.get("not-a-node", {}), {})
+                self.assertEqual(dict(D.items()), D_ref)
+                self.assertEqual(D, D_ref)
+                u, v = next(iter(G.edges()))
+                self.assertEqual(D.distance(u, v), D_ref[u].get(v, float('inf')))
+            # lazy rows (_RowView): point lookups before and after the row turns into a dict
+            D, _ = compute_distances_bfs(G, M, lazy=True)
+            for c in G.nodes():
+                ref = D_ref.get(c, {})
+                row = D.get(c, {})
+                self.assertIsInstance(row, dict)
+                for _ in range(2):                         # 2nd pass runs after materialisation
+                    for v in G.nodes():
+                        self.assertEqual(row.get(v, -1), ref.get(v, -1))
+                        self.assertEqual(v in row, v in ref)
+                        if v in ref:
+                            self.assertEqual(row[v], ref[v])
+                        else:
+                            with self.assertRaises(KeyError):
+                                row[v]
+                self.assertEqual(len(row), len(ref))
+                self.assertEqual(sorted(map(str, row)), sorted(map(str, ref)))
+                self.assertEqual(dict(row), ref)
+
+    def test_14_cpp_engine_matches_numba(self):
+        """Test 14: The C++ core gives bit-identical sp to the Numba engine (all models, tie rules, delays)."""
+        from fairspread import sim_engine as se
+        if not (se.HAS_CPP and se.HAS_NUMBA):
+            self.skipTest("needs both the C++ core (cpp_core/build) and Numba")
+        import random
+        rnd = random.Random(0)
+        for G in (nx.barabasi_albert_graph(200, 3, seed=1), nx.gnp_random_graph(200, 0.02, seed=2, directed=True)):
+            csr = GraphCSR(G)
+            for model, pM, pT in (("COICM", 0.2, 0.2), ("MCICM", 0.2, 1.0), ("WC", 0.1, 0.1)):
+                for tie in ("truth", "misinfo", "coin"):
+                    for delay in (0, 2):
+                        M = rnd.sample(range(200), 4)
+                        T = rnd.sample([v for v in range(200) if v not in M], 5) + [M[0]]
+                        kw = dict(model_type=model, pM=pM, pT=pT, tie_rule=tie, delay_r=delay,
+                                  R_runs=200, base_seed=rnd.randrange(1 << 40))
+                        a = estimate_sp_engine(csr, M, T, engine="numba", **kw)
+                        b = estimate_sp_engine(csr, M, T, engine="cpp", **kw)
+                        self.assertEqual(a.dtype, b.dtype)
+                        np.testing.assert_array_equal(a, b, err_msg=f"{model} {tie} delay={delay}")
+
+    def test_15_cmia_o_tree_dp_and_greedy(self):
+        """Test 15: CMIA-O's tree DP equals Monte Carlo on a tree graph; seeds are valid and prefix-nested."""
+        import importlib.util, random
+        spec = importlib.util.spec_from_file_location(
+            "cmia_o_test", _os.path.join(_ROOT, "algos", "cmia_o.py"))
+        cm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cm)
+        # On a tree graph MIIA(v) with full depth is the whole graph, so the DP is exact.
+        G = nx.random_tree(40, seed=3) if hasattr(nx, "random_tree") else nx.random_labeled_tree(40, seed=3)
+        rnd = random.Random(3)
+        M = rnd.sample(list(G), 2)
+        T = rnd.sample([v for v in G if v not in M], 2)
+        R = 20000
+        for tie, delay, pM, pT in (("truth", 0, 0.5, 0.5), ("misinfo", 2, 0.5, 0.5), ("coin", 0, 0.4, 1.0)):
+            sp = estimate_sp_engine(GraphCSR(G), M, T, model_type="COICM", pM=pM, pT=pT,
+                                    tie_rule=tie, delay_r=delay, R_runs=R, base_seed=5)
+            for root in [v for v in G if v not in M and v not in T][:8]:
+                p, _ = cm.tree_activation(G, M, T, root, pM, pT, depth=40, tie_rule=tie, delay=delay)
+                mc = 1.0 - sp[root]
+                se_ = math.sqrt(max(mc * (1 - mc), 1e-4) / R)
+                self.assertLess(abs(p - mc), 5 * se_, f"{tie} delay={delay} root={root}: DP {p} vs MC {mc}")
+
+        G2 = nx.barabasi_albert_graph(150, 2, seed=4)
+        M2 = {0, 1, 2}
+        s5 = self.algo_mgr.run_algo('cmia_o', G2, M2, 5, {'pM': 0.3, 'pT': 0.3})
+        s2 = self.algo_mgr.run_algo('cmia_o', G2, M2, 2, {'pM': 0.3, 'pT': 0.3})
+        self.assertEqual(len(s5), 5)
+        self.assertTrue(all(s not in M2 for s in s5))
+        self.assertEqual(s5[:2], s2)
+
+    def test_16_ftrw_group_modes(self):
+        """Test 16: every FTRW group rule (incl. community-stratified) returns valid, prefix-nested seeds."""
+        G = nx.connected_caveman_graph(6, 8)           # clear community structure
+        csr = GraphCSR(G)
+        M = {0, 9}
+        sp0 = estimate_sp_engine(csr, M, set(), "COICM", pM=0.3, pT=0.3, R_runs=200, base_seed=1)
+        vuln = set(v for v in G if v not in M and sp0[v] < 1.0)
+        base = dict(vulnerable_set=vuln, estimate_sp=estimate_sp_engine, csr=csr, R_cand=30, R_base=60, L=6)
+        for mode in ('quantile', 'stat_band', 'rescuable', 'community', 'dual'):
+            s3 = self.algo_mgr.run_algo('ftrw', G, M, 3, {'pM': 0.3, 'pT': 0.3}, group_mode=mode, **base)
+            s2 = self.algo_mgr.run_algo('ftrw', G, M, 2, {'pM': 0.3, 'pT': 0.3}, group_mode=mode, **base)
+            self.assertEqual(len(s3), 3, mode)
+            self.assertTrue(all(s not in M for s in s3), mode)
+            self.assertEqual(s3[:2], s2, f"prefix mismatch in group_mode={mode}")
+        # community rule: at least one protected node in every community that has vulnerable nodes
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ftrw_test", _os.path.join(_ROOT, "algos", "ftrw.py"))
+        ft = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ft)
+        nodes = list(G.nodes())
+        comm = ft.community_partition(G, nodes)
+        vul_idx = np.array(sorted(vuln))
+        in_P, _, cut = ft._group_community(sp0.astype(float), vul_idx, comm, 0.2, 0.0, len(nodes))
+        for c in set(comm[vul_idx]):
+            self.assertTrue(in_P[vul_idx[comm[vul_idx] == c]].any())
+        self.assertGreaterEqual(cut, float(sp0[vul_idx].min()))
+
 if __name__ == '__main__':
     unittest.main()
 
