@@ -16,19 +16,27 @@ GROUP_MODE OPTIONS (select via kwarg group_mode=):
                   can never be saved because M arrives first), OR (b) showed no sp improvement
                   over a stagnation window w. Dropped nodes stay in the candidate pool but
                   not in the restart/walk mass.  Falls back to quantile P if filter empties it.
+  'community'   Strategy 3: Community-stratified protected set (Algorithm 3 of the
+                  group-segregation note). A partition {C_c} is computed once (Louvain,
+                  cached per graph) or taken from community_labels=. In each community,
+                  P takes the nodes with sp <= the p_c-quantile of sp over C_c ∩ V_vul,
+                  p_c = p_frac * (|C_c ∩ V_vul| / |V_vul|)^comm_alpha (at least one node per
+                  community). Deficits are measured against the largest community cut, and
+                  the walk's restart mass is split across communities as
+                  h~(v) = h(v) * w_c / sum_{u in P∩C_c} h(u),  w_c ∝ (max deficit in C_c)^kappa.
   'dual'        Strategy 4: Multiplicative-weights dual.
                   Persistent per-node weights λ updated each round as
                   λ ← clip(λ^rho * exp(-eta_d*(sp - s*)), lo, hi).
                   P is the smallest set carrying (1-alpha_d) of the λ mass (high-λ nodes).
 
-Strategy 3 (community-stratified) is not implemented here; it requires community labels
-and is a comparator variant best tested in ftrw_v3.
+Monte Carlo calls pass the run's delay and tie rule (kwargs delay=, tie_rule=), so the
+selection optimises the same diffusion model that is evaluated.
 
 Parameters (all optional, pass via **kwargs):
   L=25            shortlist size
   R_cand=150      simulations per shortlisted candidate
   R_base=500      simulations for per-round sp estimate
-  group_mode='quantile' | 'stat_band' | 'rescuable' | 'dual'
+  group_mode='quantile' | 'stat_band' | 'rescuable' | 'community' | 'dual'
   p_frac=0.20     protected share (quantile / fallback)
   theta=None      fixed sp threshold instead of quantile
   phi_jump=0.80   FSPR mass share toward P
@@ -43,15 +51,24 @@ Parameters (all optional, pass via **kwargs):
   d0=2            hops from M inside which nodes are considered pinned
   stag_window=3   rounds of history to check for sp stagnation
   stag_eps=0.02   minimum sp improvement to count as "moving"
+  -- Strategy 3 (community) --
+  comm_alpha=0.0  exponent on the community's share of V_vul (0: every community uses p_frac)
+  kappa=1.0       sharpness of the community weights w_c
+  comm_resolution=1.0, comm_seed=0   Louvain settings
+  community_labels=None   optional {node: label} to use instead of Louvain
   -- Strategy 4 (dual) --
   rho=0.95        decay of the λ history
   eta_d=20.0      sensitivity to how far sp is above s*
   alpha_d=0.20    (1-alpha_d) of mass defines P
 """
+import weakref
 import numpy as np
 import networkx as nx
 import scipy.sparse as sps
 from collections import deque
+
+# Louvain partitions, computed once per graph (and per seed/resolution)
+_PARTITIONS = weakref.WeakKeyDictionary()
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +234,61 @@ def _group_rescuable(sp, vul_idx, dist_M, d0, sp_history, stag_window, stag_eps,
         return fallback_in_P, fallback_w, fallback_cut
 
 
+def community_partition(G, nodes, seed=0, resolution=1.0):
+    """Louvain community index per node (array aligned with `nodes`), cached per graph."""
+    key = (int(seed), float(resolution), len(nodes), G.number_of_edges())
+    per_graph = _PARTITIONS.setdefault(G, {})
+    if key not in per_graph:
+        Gu = G.to_undirected(as_view=True) if G.is_directed() else G
+        comms = nx.community.louvain_communities(Gu, seed=seed, resolution=resolution)
+        comms = sorted(comms, key=lambda c: (-len(c), min(map(str, c))))   # stable numbering
+        label = {v: i for i, c in enumerate(comms) for v in c}
+        per_graph[key] = np.array([label[v] for v in nodes], dtype=np.int64)
+    return per_graph[key]
+
+
+def _group_community(sp, vul_idx, comm, p_frac, comm_alpha, n):
+    """
+    Strategy 3, Steps 5-13 of Algorithm 3: worst nodes within each community.
+    Returns (in_P, w, cut) with cut = largest community cut, so every node in P
+    has a positive deficit and communities with lower sp get larger deficits.
+    """
+    sp_vul = sp[vul_idx]
+    c_vul = comm[vul_idx]
+    n_vul = len(vul_idx)
+    in_P = np.zeros(n, dtype=bool)
+    cut = -np.inf
+    for c in np.unique(c_vul):
+        mask = c_vul == c
+        p_c = p_frac * (mask.sum() / n_vul) ** comm_alpha
+        q_c = float(np.quantile(sp_vul[mask], min(1.0, max(0.0, p_c))))
+        chosen = vul_idx[mask][sp_vul[mask] <= q_c]          # contains the community's minimum
+        in_P[chosen] = True
+        cut = max(cut, q_c)
+    return in_P, in_P.astype(float), float(cut)
+
+
+def _community_rescale(h, d, in_P, comm, kappa):
+    """
+    Strategy 3, Steps 14-18: h~(v) = h(v) * w_c / Z_c for v in P, where
+    Z_c = sum of h over P ∩ C_c and w_c ∝ (max deficit d in C_c)^kappa, normalised.
+    """
+    out = np.zeros_like(h)
+    idx = np.nonzero(in_P & (h > 0))[0]
+    if len(idx) == 0:
+        return h
+    c_of = comm[idx]
+    labels = np.unique(c_of)
+    Z = np.array([h[idx[c_of == c]].sum() for c in labels])
+    dmax = np.array([d[idx[c_of == c]].max() for c in labels])
+    w = dmax ** kappa
+    w = w / w.sum()
+    for c, z, wc in zip(labels, Z, w):
+        sel = idx[c_of == c]
+        out[sel] = h[sel] * wc / z
+    return out
+
+
 def _group_dual(sp, vul_idx, lam, rho, eta_d, alpha_d, n):
     """
     Strategy 4: Multiplicative-weights dual.
@@ -301,6 +373,17 @@ def get_seeds(G, M, budget, **kw):
     stag_window  = int(kw.get('stag_window', 3))
     stag_eps     = float(kw.get('stag_eps', 0.02))
 
+    # Strategy 3 params
+    comm_alpha = float(kw.get('comm_alpha', 0.0))
+    kappa      = float(kw.get('kappa', 1.0))
+    comm_seed  = int(kw.get('comm_seed', 0))
+    comm_res   = float(kw.get('comm_resolution', 1.0))
+    comm_labels = kw.get('community_labels')
+
+    # diffusion settings used by the simulator during selection
+    delay_r  = int(kw.get('delay', 0) or 0)
+    tie_rule = kw.get('tie_rule', 'truth')
+
     # Strategy 4 params
     rho     = float(kw.get('rho', 0.95))
     eta_d   = float(kw.get('eta_d', 20.0))
@@ -318,9 +401,10 @@ def get_seeds(G, M, budget, **kw):
         graph_for_sim = G
 
     def sim(T, runs, seed):
+        extra = {} if (delay_r == 0 and tie_rule == 'truth') else {'delay_r': delay_r, 'tie_rule': tie_rule}
         return np.asarray(est(graph_for_sim, set(M), set(T),
                               model_type=model, pM=pM, pT=pT,
-                              R_runs=runs, base_seed=seed), dtype=float)
+                              R_runs=runs, base_seed=seed, **extra), dtype=float)
 
     # vulnerable set: fixed from baseline (matches the evaluation objective)
     vul = kw.get('vulnerable_set')
@@ -342,6 +426,15 @@ def get_seeds(G, M, budget, **kw):
     Gw = G.reverse(copy=False) if G.is_directed() else G
     A  = sps.csr_matrix(nx.to_scipy_sparse_array(Gw, nodelist=nodes, weight=None, format='csr'))
     AT = A.T.tocsr()
+
+    # Strategy 3: partition (computed once, cached per graph)
+    comm = None
+    if group_mode == 'community':
+        if comm_labels is not None:
+            lab = {}
+            comm = np.array([lab.setdefault(comm_labels[v], len(lab)) for v in nodes], dtype=np.int64)
+        else:
+            comm = community_partition(G, nodes, comm_seed, comm_res)
 
     # state
     blocked = np.zeros(n, dtype=bool)
@@ -381,6 +474,9 @@ def get_seeds(G, M, budget, **kw):
                 sp, vul_idx, dist_M, d0, sp_history, stag_window, stag_eps, n,
                 base_in_P, base_w, base_cut)
 
+        elif group_mode == 'community':
+            in_P, w_P, cut = _group_community(sp, vul_idx, comm, p_frac, comm_alpha, n)
+
         elif group_mode == 'dual':
             in_P, w_P, cut, lam = _group_dual(
                 sp, vul_idx, lam, rho, eta_d, alpha_d, n)
@@ -397,6 +493,10 @@ def get_seeds(G, M, budget, **kw):
         # Blend with soft per-node weights from strategy if non-uniform
         if w_P.sum() > 0 and not np.allclose(w_P[in_P], w_P[in_P].mean()):
             h[in_P] *= w_P[in_P]
+
+        # Strategy 3: split the restart mass across communities
+        if group_mode == 'community':
+            h = _community_rescale(h, d, in_P, comm, kappa)
 
         # 4. FSPR-style jump vector
         in_Uvul = np.zeros(n, dtype=bool)

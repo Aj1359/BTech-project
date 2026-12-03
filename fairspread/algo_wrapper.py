@@ -57,7 +57,7 @@ PREFIX_REUSABLE_ALGOS = {
     'topdegree', 'betweenness', 'leastcentral', 'naive_protect',
     'habc_vuln', 'random', 'proposed', 'fwrrs',
     'group_maximin_greedy', 'dp_aware_fibm', 'mindegree_hcn', 'myopic_bfs',
-    'ftrw', 'ftrw_v2', 'ftrw_v3',
+    'ftrw', 'ftrw_v2', 'ftrw_v3', 'cmia_o',
     'nsj_lfpr', 'sj_fspr', 'sj_lfpr', 'pr_target', 'pr_spread', 'pr_dist'
 }
 
@@ -80,10 +80,15 @@ class AlgoManager:
                 except Exception as e:
                     print(f"[Warning] Could not load {algo_id}: {e}")
 
-    def run_algo(self, algo_id, G, M, k, model_setting, R_select=1000, rng_seed=12345, **extra_kwargs):
+    def run_algo(self, algo_id, G, M, k, model_setting, R_select=1000, rng_seed=12345,
+                 algo_rng_seed=None, **extra_kwargs):
         """
         Standard interface:
         algo(G, M, k, model_setting, R_select, rng_seed) -> list of nodes
+
+        rng_seed seeds Python's `random` module. Algorithms with their own Monte Carlo
+        streams (ftrw*, nsj_lfpr, pr_*) read a separate `rng_seed` keyword that defaults
+        to 42; pass algo_rng_seed to set it (e.g. for replicate runs).
         """
         if algo_id not in self.loaded_funcs:
             raise KeyError(f"Algorithm '{algo_id}' is not loaded or missing.")
@@ -107,6 +112,9 @@ class AlgoManager:
             'lam': 0.5,
             **extra_kwargs
         }
+
+        if algo_rng_seed is not None:
+            kwargs['rng_seed'] = int(algo_rng_seed)
 
         # Special kwargs for betweenness
         if algo_id == 'betweenness':
