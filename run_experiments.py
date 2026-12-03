@@ -7,6 +7,7 @@ import networkx as nx
 import matplotlib.pyplot as plt
 from collections import defaultdict
 
+from fairspread import sim_engine
 from fairspread.sim_engine import (
     GraphCSR, compute_distances_bfs,
     estimate_sp_engine, evaluate_metrics_engine
@@ -185,8 +186,119 @@ def select_m_seeds(G, m_size, mode="highdeg", groups=None, seed=42):
         return set(sorted_nodes[:m_size])
 
 # ==========================================
+# Resume support
+# ==========================================
+
+def _write_json_atomic(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp, path)
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {} if default is None else default
+
+
+def _int_keyed(d):
+    """{algo: {"5": x}} from JSON -> defaultdict {algo: {5: x}}."""
+    out = defaultdict(dict)
+    for algo, per_k in d.items():
+        out[algo] = {int(k): v for k, v in per_k.items()}
+    return out
+
+
+def _load_previous(prob_dir, M_seeds, R_sim):
+    """Earlier results in prob_dir if they were made with the same M and R_sim, else None."""
+    m_info = _read_json(os.path.join(prob_dir, "M.json"), default=None)
+    if not m_info or sorted(m_info.get("M", [])) != sorted(int(x) for x in M_seeds):
+        return None
+    if m_info.get("R_sim", R_sim) != R_sim:
+        return None
+    return {"M": m_info, "summary": _read_json(os.path.join(prob_dir, "summary.json"), default=None)}
+
+
+def _claim(prob_dir):
+    """
+    Take the setting's lock file (prob_dir/.lock, holding our PID) so two runs working
+    through overlapping queues never compute the same setting at once. Returns False if
+    another live process holds it; a lock left by a killed run is taken over.
+    """
+    path = os.path.join(prob_dir, ".lock")
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                with open(path) as f:
+                    pid = int(f.read().strip() or 0)
+                if pid == os.getpid():
+                    return True
+                os.kill(pid, 0)                     # raises if that process is gone
+                return False
+            except (ProcessLookupError, ValueError):
+                try:
+                    os.remove(path)                 # stale lock
+                except FileNotFoundError:
+                    pass
+            except PermissionError:
+                return False
+    return False
+
+
+def _release(prob_dir):
+    try:
+        os.remove(os.path.join(prob_dir, ".lock"))
+    except FileNotFoundError:
+        pass
+
+
+class SeedCache:
+    """
+    Per-setting record of each algorithm's selected seeds and selection time
+    (prob_dir/_seed_cache.json), written after every selection. With --resume an
+    interrupted setting continues from the next algorithm instead of starting over;
+    evaluation is deterministic (fixed seeds), so the metrics come out the same.
+    """
+
+    def __init__(self, path, enabled):
+        self.path = path
+        self.enabled = enabled
+        self.data = {}
+        if enabled and os.path.exists(path):
+            try:
+                with open(path) as f:
+                    self.data = json.load(f)
+            except (OSError, ValueError):
+                self.data = {}
+
+    def get(self, key):
+        return self.data.get(key) if self.enabled else None
+
+    def put(self, key, T, runtime):
+        self.data[key] = {"T": [int(x) for x in T], "runtime": float(runtime)}
+        _write_json_atomic(self.path, self.data)
+
+
+# ==========================================
 # Main Experiment Pipeline
 # ==========================================
+
+DATASETS = [
+    {"name": "Facebook", "file": "facebook_combined.txt", "alpha": 0.20, "run_mcicm": True, "directed": False},
+    {"name": "Arenas_email", "file": "email-Eu-core.txt", "alpha": 0.30, "run_mcicm": True, "directed": False},
+    {"name": "CA-GrQc", "file": "ca-GrQc.txt", "alpha": 0.15, "run_mcicm": False, "directed": False},
+    {"name": "CA-HepTh", "file": "ca-HepTh.txt", "alpha": 0.15, "run_mcicm": False, "directed": False},
+    {"name": "CA-AstroPh", "file": "ca-AstroPh.txt", "alpha": 0.25, "run_mcicm": False, "directed": False},
+]
+
 
 def run_experiment_pipeline(
     results_dir="results",
@@ -196,32 +308,51 @@ def run_experiment_pipeline(
     m_modes=["highdeg"],
     target_networks=None,
     group_mode="binary",
-    split_quantile=0.5
+    split_quantile=0.5,
+    models=("COICM", "MCICM"),
+    algos=None,
+    skip_algos=None,
+    engine=None,
+    resume=False,
+    placement_dirs=False,
 ):
+    """
+    models      diffusion models to run (MCICM only on networks with run_mcicm=True)
+    algos       run only these algorithm ids (default: all loaded)
+    skip_algos  algorithm ids to leave out
+    engine      Monte Carlo engine: 'numba', 'cpp' or 'auto' (default: sim_engine.ENGINE)
+    resume      skip settings whose summary.json exists; reuse seeds from _seed_cache.json
+    placement_dirs  always write to <net>/m_<mode>/<probs>/ (otherwise only when several
+                modes run), so placements run one at a time share the full-run layout
+    """
+    if engine:
+        sim_engine.set_engine(engine)
     print("====================================================================")
     print("   Fair Truth-Spreader Placement Benchmark - Complete Runner       ")
     print(f"   Monte Carlo Runs: {R_sim} | Budgets k: {budgets} | M Size: {m_size}")
     print(f"   M Placement Modes: {m_modes} | Group Mode: {group_mode}")
+    print(f"   Models: {list(models)} | Engine: {sim_engine.active_engine()} | Resume: {resume}")
     print("====================================================================")
 
     os.makedirs(results_dir, exist_ok=True)
     algo_mgr = AlgoManager()
     print(f"Loaded {len(algo_mgr.loaded_funcs)} algorithms from algos/ directory.")
+    algo_ids = [a for a in algo_mgr.loaded_funcs
+                if (not algos or a in algos) and (not skip_algos or a not in skip_algos)]
+    unknown = set(algos or []) - set(algo_mgr.loaded_funcs)
+    if unknown:
+        raise ValueError(f"Unknown algorithm ids: {sorted(unknown)}")
+    if algos or skip_algos:
+        print(f"Running {len(algo_ids)} algorithms: {algo_ids}")
 
     # Datasets with calibrated/thesis propagation probabilities
-    datasets = [
-        {"name": "Facebook", "file": os.path.join(ROOT, "networks", "facebook_combined.txt"), "alpha": 0.20, "run_mcicm": True, "directed": False},
-        {"name": "Arenas_email", "file": os.path.join(ROOT, "networks", "email-Eu-core.txt"), "alpha": 0.30, "run_mcicm": True, "directed": False},
-        {"name": "CA-GrQc", "file": os.path.join(ROOT, "networks", "ca-GrQc.txt"), "alpha": 0.15, "run_mcicm": False, "directed": False},
-        {"name": "CA-HepTh", "file": os.path.join(ROOT, "networks", "ca-HepTh.txt"), "alpha": 0.15, "run_mcicm": False, "directed": False},
-        {"name": "CA-AstroPh", "file": os.path.join(ROOT, "networks", "ca-AstroPh.txt"), "alpha": 0.25, "run_mcicm": False, "directed": False}
-    ]
+    datasets = [dict(ds, file=os.path.join(ROOT, "networks", ds["file"])) for ds in DATASETS]
 
     if target_networks:
         datasets = [ds for ds in datasets if ds["name"] in target_networks]
 
     # Diffusion models to execute: COICM and MCICM
-    model_families = ["COICM", "MCICM"]
+    model_families = [m for m in ("COICM", "MCICM") if m in models]
 
     for model_family in model_families:
         family_dir = os.path.join(results_dir, model_family)
@@ -245,7 +376,11 @@ def run_experiment_pipeline(
             print(f"    Extracted {comp_type}: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
 
             csr_graph = GraphCSR(G)
-            groups = assign_communities(G, seed=42)
+            # Louvain communities: used to place M (majority/minority/split_prop) and, in
+            # community group mode, as the fairness groups. Kept separate from the per-setting
+            # binary groups, which used to overwrite them and change later placements.
+            communities = assign_communities(G, seed=42)
+            groups = communities
             unique_groups = sorted(list(set(groups.values())))
 
             # Network output folder inside model family
@@ -263,16 +398,37 @@ def run_experiment_pipeline(
 
             for m_mode in m_modes:
                 # Subfolder organization
-                if len(m_modes) > 1:
+                if len(m_modes) > 1 or placement_dirs:
                     prob_dir = os.path.join(net_dir, f"m_{m_mode}", prob_base)
                 else:
                     prob_dir = os.path.join(net_dir, prob_base)
                 os.makedirs(prob_dir, exist_ok=True)
 
-                print(f"\n    [M Mode: {m_mode}] Running: {prob_base} (pM={pM_val}, pT={pT_val})")
+                # Select M seeds according to mode (always from the Louvain communities)
+                M_seeds = select_m_seeds(G, m_size, mode=m_mode, groups=communities, seed=42)
 
-                # Select M seeds according to mode
-                M_seeds = select_m_seeds(G, m_size, mode=m_mode, groups=groups, seed=42)
+                # Earlier results in this folder are kept and merged with this run's only if
+                # they were made with the same M and the same Monte Carlo budget.
+                prev = _load_previous(prob_dir, M_seeds, R_sim)
+                if prev is None and os.path.exists(os.path.join(prob_dir, "M.json")):
+                    print(f"\n    [M Mode: {m_mode}] earlier results in {prob_dir} used another M or R_sim: replacing them")
+                    for stale in ("summary.json", "_seed_cache.json"):   # never let them mark this M as done
+                        if os.path.exists(os.path.join(prob_dir, stale)):
+                            os.remove(os.path.join(prob_dir, stale))
+                if (resume and prev is not None and prev.get("summary")
+                        and set(algo_ids) <= set(prev["summary"].get("algorithms", []))
+                        and set(budgets) <= set(prev["summary"].get("budgets", []))):
+                    print(f"\n    [M Mode: {m_mode}] {prob_base}: already complete (summary.json), skipping")
+                    continue
+                if not _claim(prob_dir):
+                    print(f"\n    [M Mode: {m_mode}] {prob_base}: being computed by another process, skipping")
+                    continue
+                seed_cache = SeedCache(os.path.join(prob_dir, "_seed_cache.json"), enabled=resume and prev is not None)
+                if seed_cache.data:
+                    print(f"\n    [M Mode: {m_mode}] resuming with {len(seed_cache.data)} cached selections")
+                seed_cache.enabled = True
+
+                print(f"\n    [M Mode: {m_mode}] Running: {prob_base} (pM={pM_val}, pT={pT_val})")
                 D, D_M = compute_distances_bfs(G, M_seeds)
 
                 # 1. Baseline Evaluation with T = empty
@@ -309,6 +465,7 @@ def run_experiment_pipeline(
                     n_unprot = sum(1 for g in groups.values() if g == 1)
                     print(f"          Grouping: Binary (Protected [Group 0]={n_prot}, Unprotected [Group 1]={n_unprot})")
                 else:
+                    groups = communities
                     unique_groups = sorted(list(set(groups.values())))
                     print(f"          Grouping: Community ({len(unique_groups)} Louvain communities)")
 
@@ -324,13 +481,14 @@ def run_experiment_pipeline(
                         "avg_sp": float(np.mean(sp0_vuln))
                     }
                 }
-                with open(os.path.join(prob_dir, "M.json"), "w") as f:
-                    json.dump(m_info, f, indent=2)
+                m_info["R_sim"] = R_sim
+                _write_json_atomic(os.path.join(prob_dir, "M.json"), m_info)
 
-                # Metrics collectors for plotting vs k
-                sp_vs_k = defaultdict(dict)
-                p05_vs_k = defaultdict(dict)
-                saved_frac_vs_k = defaultdict(dict)
+                # Metrics collectors for plotting vs k (start from earlier algorithms' results)
+                prev_summary = (prev or {}).get("summary") or {}
+                sp_vs_k = _int_keyed(prev_summary.get("sp_vs_k", {}))
+                p05_vs_k = _int_keyed(prev_summary.get("p05_vs_k", {}))
+                saved_frac_vs_k = _int_keyed(prev_summary.get("saved_frac_vs_k", {}))
 
                 max_k = max(budgets)
                 prefix_cache = {}
@@ -340,22 +498,29 @@ def run_experiment_pipeline(
                     k_dir = os.path.join(prob_dir, f"k_{k}")
                     os.makedirs(k_dir, exist_ok=True)
 
-                    k_seeds = {}
-                    k_metrics = {}
+                    k_seeds = _read_json(os.path.join(k_dir, "seeds.json")) if prev is not None else {}
+                    k_metrics = _read_json(os.path.join(k_dir, "metrics.json")) if prev is not None else {}
 
                     print(f"         -> Evaluating Budget k = {k}...")
 
-                    for algo_id in algo_mgr.loaded_funcs.keys():
+                    for algo_id in algo_ids:
                         # Skip greedy maximin on large networks
                         if algo_id == 'greedy_maximin' and G.number_of_nodes() > 500:
                             continue
 
                         try:
                             start_time = time.time()
+                            cache_key = algo_id if algo_id in PREFIX_REUSABLE_ALGOS else f"{algo_id}@k{k}"
+                            cached = seed_cache.get(cache_key)
 
                             # Determine seed set T using prefix reuse if applicable
                             if algo_id in PREFIX_REUSABLE_ALGOS and algo_id in prefix_cache:
                                 T = prefix_cache[algo_id][:k]
+                            elif cached is not None:
+                                T_full = cached["T"]
+                                if algo_id in PREFIX_REUSABLE_ALGOS:
+                                    prefix_cache[algo_id] = T_full
+                                T = T_full[:k]
                             else:
                                 run_k = max_k if algo_id in PREFIX_REUSABLE_ALGOS else k
                                 T_full = algo_mgr.run_algo(
@@ -374,8 +539,11 @@ def run_experiment_pipeline(
                                     T = T_full[:k]
                                 else:
                                     T = T_full[:k]
+                                seed_cache.put(cache_key, T_full, time.time() - start_time)
 
                             sel_runtime = time.time() - start_time
+                            if cached is not None and not (algo_id in PREFIX_REUSABLE_ALGOS and k != budgets[0]):
+                                sel_runtime = cached["runtime"]      # time of the original selection
 
                             # Paired Evaluation Run (Common Random Numbers with baseline sp0)
                             eval_seed = 12345
@@ -410,11 +578,8 @@ def run_experiment_pipeline(
                             print(f"            [Error] {algo_id} at k={k}: {e}")
 
                     # Save seeds and metrics for this budget k
-                    with open(os.path.join(k_dir, "seeds.json"), "w") as f:
-                        json.dump(k_seeds, f, indent=2)
-
-                    with open(os.path.join(k_dir, "metrics.json"), "w") as f:
-                        json.dump(k_metrics, f, indent=2)
+                    _write_json_atomic(os.path.join(k_dir, "seeds.json"), k_seeds)
+                    _write_json_atomic(os.path.join(k_dir, "metrics.json"), k_metrics)
 
                 # Generate Line Graphs at the probability folder level
                 plot_metric_vs_k(
@@ -451,16 +616,19 @@ def run_experiment_pipeline(
                     "p05_vs_k": p05_vs_k,
                     "saved_frac_vs_k": saved_frac_vs_k
                 }
-                with open(os.path.join(prob_dir, "summary.json"), "w") as f:
-                    json.dump(summary_info, f, indent=2)
+                summary_info["algorithms"] = list(dict.fromkeys(prev_summary.get("algorithms", []) + algo_ids))
+                summary_info["budgets"] = sorted(set(budgets) | set(prev_summary.get("budgets", [])))
+                summary_info["engine"] = sim_engine.active_engine()
+                _write_json_atomic(os.path.join(prob_dir, "summary.json"), summary_info)
 
+                _release(prob_dir)
                 print(f"       [Complete] Summary and line graphs generated in {prob_dir}")
 
                 # Immediate analysis table for this network run
                 print_summary_table(summary_info)
 
     print("\n====================================================================")
-    print("   All Experiments Completed Successfully! Results in results/     ")
+    print(f"   All Experiments Completed Successfully! Results in {results_dir}/")
     print("====================================================================")
 
 if __name__ == "__main__":
@@ -476,6 +644,17 @@ if __name__ == "__main__":
                         help="Grouping method for FSPR/LFPR and group fairness: 'binary' (Protected vs Unprotected) or 'community' (Louvain)")
     parser.add_argument("--split_quantile", type=float, default=0.5,
                         help="Quantile of sp0 distribution defining Protected vs Unprotected in binary mode (default: 0.5)")
+    parser.add_argument("--models", nargs="+", default=["COICM", "MCICM"], choices=["COICM", "MCICM"],
+                        help="Diffusion models to run (MCICM only on Facebook and Arenas_email)")
+    parser.add_argument("--algos", nargs="+", default=None, help="Run only these algorithm ids")
+    parser.add_argument("--skip_algos", nargs="+", default=None, help="Algorithm ids to leave out")
+    parser.add_argument("--engine", default=None, choices=["numba", "cpp", "auto"],
+                        help="Monte Carlo engine (default: FAIRSPREAD_ENGINE or auto = C++ if built)")
+    parser.add_argument("--results_dir", default="results", help="Output folder (default: results)")
+    parser.add_argument("--placement_dirs", action="store_true",
+                        help="Always put results under m_<mode>/ (same layout as a run with several modes)")
+    parser.add_argument("--resume", action="store_true",
+                        help="Skip settings that already have summary.json and reuse cached seed selections")
     args = parser.parse_args()
 
     active_modes = args.m_modes
@@ -488,5 +667,12 @@ if __name__ == "__main__":
         budgets=args.budgets,
         target_networks=args.networks,
         group_mode=args.group_mode,
-        split_quantile=args.split_quantile
+        split_quantile=args.split_quantile,
+        models=args.models,
+        algos=args.algos,
+        skip_algos=args.skip_algos,
+        engine=args.engine,
+        resume=args.resume,
+        results_dir=args.results_dir,
+        placement_dirs=args.placement_dirs,
     )
