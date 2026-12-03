@@ -8,6 +8,9 @@ python-louvain>=0.16   # imported as `community` (Louvain community detection)
 # Optional but strongly recommended: JIT-compiles the Monte Carlo engine (10-100x faster)
 numba>=0.56
 
+# Optional: only to build the C++ engine in cpp_core/ (see cpp_core/README.md)
+# pybind11>=2.10
+
 # Only needed by legacy/runner.py and legacy/aggregator.py
 pyyaml>=6.0
 pandas>=1.3

@@ -24,6 +24,10 @@ struct MetricSummary {
     std::vector<int> sp_hist20;
 };
 
+// Standalone metric suite (used by tests/test_core.cpp). The Python pipeline does
+// not call this: it takes sp(v) from estimate_sp and computes the metrics in
+// sim_engine.evaluate_metrics_engine, whose definitions differ in places
+// (sampled consistency, small-group filter, speed proxy).
 MetricSummary evaluate_metrics_cpp(
     const GraphCSR& graph,
     const std::vector<int>& M_seeds,
@@ -32,11 +36,11 @@ MetricSummary evaluate_metrics_cpp(
     const std::vector<float>& sp0,
     const std::vector<int>& vulnerable_nodes,
     const std::string& model_type,
-    float pM,
-    float pT,
-    float gamma_T,
-    float c_T,
-    float c_M,
+    double pM,
+    double pT,
+    double gamma_T,
+    double c_T,
+    double c_M,
     const std::string& tie_rule,
     int delay_r,
     int R_eval,

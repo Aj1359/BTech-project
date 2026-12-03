@@ -4,7 +4,12 @@ project(fair_spread_cpp LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(OpenMP)
+find_package(Threads REQUIRED)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 add_library(fair_spread_core STATIC
     src/diffusion.cpp
@@ -12,9 +17,9 @@ add_library(fair_spread_core STATIC
 )
 target_include_directories(fair_spread_core PUBLIC include)
 
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(fair_spread_core PUBLIC OpenMP::OpenMP_CXX)
-endif()
+target_link_libraries(fair_spread_core PUBLIC Threads::Threads)
+
+# Parallelism uses std::thread (no OpenMP needed, so Apple clang works as is).
 
 # Standalone test executable
 add_executable(test_core tests/test_core.cpp)

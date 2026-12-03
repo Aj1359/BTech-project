@@ -30,17 +30,19 @@ std::vector<uint16_t> compute_distances_bfs(
     std::vector<uint16_t>& out_D_M
 );
 
-// Unified multithreaded diffusion simulator
+// Monte Carlo save probability sp(v) = 1 - P(v ends misinformed), multithreaded.
+// Bit-identical to the Numba engine for the same arguments (see cascade.hpp).
+// num_threads <= 0 uses all hardware threads.
 std::vector<float> estimate_sp_cpp(
     const GraphCSR& graph,
     const std::vector<int>& M_seeds,
     const std::vector<int>& T_seeds,
     const std::string& model_type,
-    float pM,
-    float pT,
-    float gamma_T,
-    float c_T,
-    float c_M,
+    double pM,
+    double pT,
+    double gamma_T,
+    double c_T,
+    double c_M,
     const std::string& tie_rule,
     int delay_r,
     int R_runs,

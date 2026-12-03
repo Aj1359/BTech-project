@@ -1,7 +1,9 @@
 import math
+import os
+import sys
 import numpy as np
 import networkx as nx
-from collections import deque
+from collections import deque, OrderedDict
 
 try:
     from numba import njit, prange
@@ -17,11 +19,61 @@ except Exception:
     prange = range
 
 
-try:
-    import fair_spread_cpp
-    HAS_CPP = True
-except ImportError:
-    HAS_CPP = False
+def _import_cpp():
+    """The optional C++ core (cpp_core/). Looks on sys.path first, then in cpp_core/build."""
+    try:
+        import fair_spread_cpp
+        return fair_spread_cpp
+    except ImportError:
+        pass
+    build = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cpp_core", "build")
+    if os.path.isdir(build):
+        sys.path.append(build)
+        try:
+            import fair_spread_cpp
+            return fair_spread_cpp
+        except ImportError:
+            sys.path.remove(build)
+    return None
+
+
+fair_spread_cpp = _import_cpp()
+HAS_CPP = fair_spread_cpp is not None
+
+# Which Monte Carlo engine estimate_sp_engine uses:
+#   "numba" - the Numba kernel below (pure Python if Numba is missing)
+#   "cpp"   - the C++ core; error if it is not built
+#   "auto"  - C++ if built, else Numba
+# Both engines give bit-identical sp for the same arguments (tests/test_validation.py
+# test_14), so the choice only affects speed. Set with FAIRSPREAD_ENGINE or set_engine().
+_ENGINES = ("numba", "cpp", "auto")
+ENGINE = os.environ.get("FAIRSPREAD_ENGINE", "auto").lower()
+if ENGINE not in _ENGINES:
+    raise ValueError(f"FAIRSPREAD_ENGINE must be one of {_ENGINES}, got {ENGINE!r}")
+CPP_THREADS = int(os.environ.get("FAIRSPREAD_CPP_THREADS", "0"))   # 0 = all hardware threads
+
+
+def set_engine(name):
+    """Select the Monte Carlo engine for subsequent estimate_sp_engine calls."""
+    global ENGINE
+    name = name.lower()
+    if name not in _ENGINES:
+        raise ValueError(f"engine must be one of {_ENGINES}, got {name!r}")
+    if name == "cpp" and not HAS_CPP:
+        raise RuntimeError("engine 'cpp' requested but fair_spread_cpp is not built (see cpp_core/README.md)")
+    ENGINE = name
+
+
+def active_engine(engine=None):
+    """Resolve an engine name ("auto" -> "cpp" or "numba")."""
+    name = (engine or ENGINE).lower()
+    if name == "auto":
+        return "cpp" if HAS_CPP else "numba"
+    if name == "cpp" and not HAS_CPP:
+        raise RuntimeError("engine 'cpp' requested but fair_spread_cpp is not built (see cpp_core/README.md)")
+    if name not in _ENGINES:
+        raise ValueError(f"engine must be one of {_ENGINES}, got {name!r}")
+    return name
 
 
 class GraphCSR:
@@ -49,6 +101,19 @@ class GraphCSR:
         self.col_indices = np.array(col_indices, dtype=np.int32)
         self.in_degrees = np.array(in_degrees, dtype=np.int32)
         self.out_degrees = np.array(out_degrees, dtype=np.int32)
+        self._cpp_graph = None
+
+    def cpp_graph(self):
+        """The same graph as a fair_spread_cpp.GraphCSR (built once, then cached)."""
+        if getattr(self, "_cpp_graph", None) is None:
+            self._cpp_graph = fair_spread_cpp.GraphCSR(
+                self.row_ptr, self.col_indices, self.in_degrees, self.out_degrees)
+        return self._cpp_graph
+
+    def __getstate__(self):          # the C++ object is not picklable; rebuild it on demand
+        d = dict(self.__dict__)
+        d["_cpp_graph"] = None
+        return d
 
 # ── SplitMix64 RNG ──────────────────────────────────────────────────────────
 # When Numba is available the @njit path compiles to native uint64 (no warnings).
@@ -238,9 +303,336 @@ def _estimate_sp_numba(
 
 
 
-def compute_distances_bfs(G, M_seeds):
+# ── All-pairs BFS distances ─────────────────────────────────────────────────
+#
+# PROTECT-family algorithms need D[c][v] = hop distance from c to v in G with
+# every edge INTO a misinformation seed removed (truth cannot pass through M).
+# The original implementation used networkx's pure-Python all-pairs BFS.
+# compute_distances_bfs() below runs the BFS in compiled code over CSR arrays
+# (Numba, parallel over sources; SciPy sparse products when Numba is missing)
+# into one dense uint8 matrix, then exposes it as a dict-of-dicts so every
+# existing algorithm runs unchanged.
+
+EAGER_MAX_NODES = 5000      # up to here D is a plain, fully built dict-of-dicts (old memory use)
+
+
+class DistanceMatrix(dict):
+    """
+    All-pairs hop distances: a real dict-of-dicts {c: {v: dist}} (as returned by
+    nx.all_pairs_shortest_path_length; unreachable v are absent) that also carries the
+    dense matrix it was built from. Lookups like D.get(c, {}).get(v) run at plain-dict speed.
+
+    Array interface for new, vectorised code:
+        D.matrix[i, j]    node order D.nodes / D.node_to_idx; D.unreachable marks "no path"
+        D.row(c)          numpy row of distances from c
+        D.distance(u, v)  int, or float('inf') if unreachable
+    """
+
+    def __init__(self, matrix, nodes, unreachable, build_rows=True):
+        super().__init__()
+        self.matrix = matrix
+        self.nodes = list(nodes)
+        self.node_to_idx = {v: i for i, v in enumerate(self.nodes)}
+        self.unreachable = int(unreachable)
+        # Keys are the graph's own node objects: dict lookups by the algorithms (which hold
+        # those same objects) then hit the identity fast path instead of comparing values.
+        self._node_list = self.nodes
+        if build_rows:
+            for i, c in enumerate(self.nodes):
+                dict.__setitem__(self, c, self._build_row(i))
+
+    def _build_row(self, i):
+        row = self.matrix[i]
+        js = np.flatnonzero(row != self.unreachable)
+        if len(js) == len(row):
+            return dict(zip(self._node_list, row.tolist()))
+        nl = self._node_list
+        return {nl[j]: d for j, d in zip(js.tolist(), row[js].tolist())}
+
+    def row(self, c):
+        return self.matrix[self.node_to_idx[c]]
+
+    def distance(self, u, v):
+        d = int(self.matrix[self.node_to_idx[u], self.node_to_idx[v]])
+        return float('inf') if d == self.unreachable else d
+
+    def __reduce__(self):
+        return (self.__class__, (self.matrix, self.nodes, self.unreachable))
+
+
+class _RowView(dict):
+    """
+    One row of a LazyDistanceMatrix, {v: dist} for reachable v, read straight from the
+    numpy row. Creating it is O(1), so `D.get(c, {}).get(v)` over many candidates c no
+    longer builds an n-entry dict per candidate. Once a caller has looked up more than
+    n/64 entries through it (it is scanning the row), it builds the real dict once and
+    uses that, so full scans cost about what a prebuilt row costs.
+    It is a dict subclass (algorithms check isinstance(D[c], dict)); the dict storage
+    itself stays empty and every read method is overridden.
+    """
+    __slots__ = ("_row", "_idx", "_nodes", "_unr", "_full", "_budget")
+
+    def __init__(self, row, idx, nodes, unreachable):
+        super().__init__()
+        self._row = row
+        self._idx = idx
+        self._nodes = nodes
+        self._unr = unreachable
+        self._full = None
+        self._budget = max(32, len(nodes) // 64)
+
+    def _materialize(self):
+        if self._full is None:
+            row = self._row
+            js = np.flatnonzero(row != self._unr)
+            nl = self._nodes
+            if len(js) == len(row):
+                self._full = dict(zip(nl, row.tolist()))
+            else:
+                self._full = {nl[j]: d for j, d in zip(js.tolist(), row[js].tolist())}
+        return self._full
+
+    def get(self, v, default=None):
+        f = self._full
+        if f is not None:
+            return f.get(v, default)
+        self._budget -= 1
+        if self._budget < 0:
+            return self._materialize().get(v, default)
+        j = self._idx.get(v)
+        if j is None:
+            return default
+        d = self._row[j]
+        return default if d == self._unr else int(d)
+
+    def __getitem__(self, v):
+        r = self.get(v, _MISSING)
+        if r is _MISSING:
+            raise KeyError(v)
+        return r
+
+    def __contains__(self, v):
+        return self.get(v, _MISSING) is not _MISSING
+
+    def __iter__(self):
+        return iter(self._materialize())
+
+    def __len__(self):
+        return len(self._materialize())
+
+    def keys(self):
+        return self._materialize().keys()
+
+    def items(self):
+        return self._materialize().items()
+
+    def values(self):
+        return self._materialize().values()
+
+    def copy(self):
+        return dict(self._materialize())
+
+    def __eq__(self, other):
+        return self._materialize() == (other._materialize() if isinstance(other, _RowView) else other)
+
+    def __ne__(self, other):
+        return not self == other
+
+    __hash__ = None
+
+    def __repr__(self):
+        return repr(self._materialize())
+
+    def __reduce__(self):
+        return (dict, (self._materialize(),))
+
+
+_MISSING = object()
+
+
+class LazyDistanceMatrix(DistanceMatrix):
+    """
+    Memory-bounded variant for large graphs (n > EAGER_MAX_NODES), where a full
+    dict-of-dicts would not fit in memory. Still a dict subclass with the same interface,
+    but D[c] is a _RowView over the matrix row (O(1) to create; it turns into a real dict
+    only if most of it is read). The most recently used `cache_rows` rows are kept, so
+    rows read repeatedly (e.g. those of M or T) stay materialised.
+    """
+
+    def __init__(self, matrix, nodes, unreachable, cache_rows=128):
+        super().__init__(matrix, nodes, unreachable, build_rows=False)
+        self._cache = OrderedDict()
+        self._cache_rows = cache_rows
+
+    def __getitem__(self, c):
+        r = self._cache.get(c)
+        if r is not None:
+            self._cache.move_to_end(c)
+            return r
+        r = _RowView(self.matrix[self.node_to_idx[c]],   # KeyError for unknown c, like a dict
+                     self.node_to_idx, self._node_list, self.unreachable)
+        self._cache[c] = r
+        if len(self._cache) > self._cache_rows:
+            self._cache.popitem(last=False)
+        return r
+
+    def get(self, c, default=None):
+        if c in self.node_to_idx:
+            return self[c]
+        return default
+
+    def __contains__(self, c):
+        return c in self.node_to_idx
+
+    def __iter__(self):
+        return iter(self.nodes)
+
+    def __len__(self):
+        return len(self.nodes)
+
+    def keys(self):
+        return list(self.nodes)
+
+    def items(self):
+        return ((c, self[c]) for c in self.nodes)
+
+    def values(self):
+        return (self[c] for c in self.nodes)
+
+    def __eq__(self, other):
+        return isinstance(other, dict) and len(other) == len(self) and all(
+            c in other and self[c] == other[c] for c in self.nodes)
+
+    __hash__ = None
+
+    def __repr__(self):
+        return f"LazyDistanceMatrix({len(self.nodes)} nodes, {self.matrix.dtype} matrix)"
+
+    def __reduce__(self):
+        return (self.__class__, (self.matrix, self.nodes, self.unreachable, self._cache_rows))
+
+
+if HAS_NUMBA:
+    @njit(parallel=True, cache=True)
+    def _apsp_bfs_numba(indptr, indices, out, sentinel):
+        """BFS from every source in parallel over CSR arrays. out[s, v] = hops from s to v,
+        or sentinel if unreachable. Returns a flag per source that is 1 if a distance did not
+        fit below sentinel (the caller then retries with a wider dtype)."""
+        n = indptr.shape[0] - 1
+        overflow = np.zeros(n, dtype=np.uint8)
+        for s in prange(n):
+            row = out[s]
+            for j in range(n):
+                row[j] = sentinel
+            queue = np.empty(n, dtype=np.int32)
+            head = 0
+            tail = 1
+            queue[0] = s
+            row[s] = 0
+            while head < tail:
+                u = queue[head]
+                head += 1
+                nd = int(row[u]) + 1
+                if nd >= sentinel:
+                    overflow[s] = 1
+                    break
+                for k in range(indptr[u], indptr[u + 1]):
+                    v = indices[k]
+                    if row[v] == sentinel:
+                        row[v] = nd
+                        queue[tail] = v
+                        tail += 1
+        return overflow
+
+
+def _csr_without_edges_into(G, nodes, M_seeds):
+    """Adjacency (row = source, column = target) with all edges into M removed."""
+    import scipy.sparse as sps
+    A = nx.to_scipy_sparse_array(G, nodelist=nodes, weight=None, format='csr', dtype=np.int8)
+    A = sps.csr_matrix(A)
+    idx = {v: i for i, v in enumerate(nodes)}
+    keep = np.ones(len(nodes), dtype=np.int8)
+    for m in M_seeds:
+        if m in idx:
+            keep[idx[m]] = 0
+    A = sps.csr_matrix(A @ sps.diags(keep))
+    A.eliminate_zeros()
+    return A
+
+
+def _apsp_matrix(A, dtype):
+    """Fills an n x n matrix of BFS distances in the given unsigned dtype.
+    Returns (matrix, ok) where ok is False if some distance did not fit."""
+    n = A.shape[0]
+    sentinel = np.iinfo(dtype).max
+    out = np.empty((n, n), dtype=dtype)
+    if n == 0:
+        return out, True
+    if HAS_NUMBA:
+        ov = _apsp_bfs_numba(A.indptr.astype(np.int64), A.indices.astype(np.int32), out, sentinel)
+        return out, not ov.any()
+    # Fallback without Numba: level-synchronous BFS from a batch of sources at once, one sparse
+    # matrix product per level (frontier @ A), all in SciPy's compiled code.
+    import scipy.sparse as sps
+    Af = sps.csr_matrix(A, dtype=np.float32)          # float32: path counts never wrap to 0
+    batch = 1024
+    for start in range(0, n, batch):
+        src = np.arange(start, min(n, start + batch))
+        b = len(src)
+        blk = out[start:start + b]
+        blk.fill(sentinel)
+        blk[np.arange(b), src] = 0
+        F = sps.csr_matrix((np.ones(b, np.float32), (np.arange(b), src)), shape=(b, n))
+        level = 0
+        while F.nnz:
+            level += 1
+            if level >= sentinel:
+                return out, False
+            R = (F @ Af).tocoo()
+            new = blk[R.row, R.col] == sentinel
+            r, c = R.row[new], R.col[new]
+            blk[r, c] = level
+            F = sps.csr_matrix((np.ones(len(r), np.float32), (r, c)), shape=(b, n))
+    return out, True
+
+
+def compute_distances_bfs(G, M_seeds, lazy=None):
     """
     Computes all-pairs shortest path distance on G with incoming edges to M removed.
+    Returns (D, D_M):
+        D   -- dict-of-dicts {c: {v: dist}} (v absent if unreachable), identical to
+               compute_distances_bfs_nx; a DistanceMatrix, or a LazyDistanceMatrix when
+               lazy=True (default: lazy only for graphs above EAGER_MAX_NODES nodes)
+        D_M -- {v: distance from the nearest misinformation seed, or float('inf')}
+    """
+    nodes = list(G.nodes())
+    A = _csr_without_edges_into(G, nodes, M_seeds)
+    idx = {v: i for i, v in enumerate(nodes)}
+
+    matrix, ok = None, False
+    for dtype in (np.uint8, np.uint16, np.uint32):
+        matrix, ok = _apsp_matrix(A, dtype)
+        if ok:
+            break
+    if lazy is None:
+        lazy = len(nodes) > EAGER_MAX_NODES
+    cls = LazyDistanceMatrix if lazy else DistanceMatrix
+    D = cls(matrix, nodes, np.iinfo(matrix.dtype).max)
+
+    D_M = {v: float('inf') for v in nodes}
+    m_idx = [idx[m] for m in M_seeds if m in idx]
+    if m_idx:
+        best = matrix[m_idx].min(axis=0)
+        for v, d in zip(nodes, best.tolist()):
+            if d != D.unreachable:
+                D_M[v] = d
+    return D, D_M
+
+
+def compute_distances_bfs_nx(G, M_seeds):
+    """
+    Reference implementation (original, networkx): all-pairs shortest path distance on G
+    with incoming edges to M removed, as a dict-of-dicts. Slow and memory-heavy; kept for tests.
     Returns (D, D_M)
     """
     G_prime = G.copy()
@@ -295,6 +687,8 @@ def estimate_sp_engine(
     if len(args) >= 3:
         R_runs = args[2]
 
+    engine = kwargs.pop('engine', None)
+
     # Keyword overrides
     if 'R' in kwargs:
         R_runs = kwargs['R']
@@ -314,6 +708,13 @@ def estimate_sp_engine(
     m_arr = np.array(list(M_seeds), dtype=np.int32)
     t_arr = np.array(list(T_seeds), dtype=np.int32)
 
+    if active_engine(engine) == "cpp":
+        return fair_spread_cpp.estimate_sp(
+            csr_graph.cpp_graph(), m_arr, t_arr, model_type=str(model_type),
+            pM=float(pM), pT=float(pT), gamma_T=float(gamma_T), c_T=float(c_T), c_M=float(c_M),
+            tie_rule=str(tie_rule), delay_r=int(delay_r), R_runs=int(R_runs),
+            base_seed=int(base_seed), num_threads=CPP_THREADS)
+
     return _estimate_sp_numba(
         csr_graph.row_ptr, csr_graph.col_indices, csr_graph.in_degrees,
         m_arr, t_arr,
@@ -325,13 +726,13 @@ def evaluate_metrics_engine(
     G, csr_graph, M_seeds, T_seeds, group_labels,
     sp0, vulnerable_nodes,
     model_type="COICM", pM=0.1, pT=0.1, gamma_T=1.0, c_T=1.0, c_M=1.0,
-    tie_rule="truth", delay_r=0, R_eval=10000, eval_seed=54321
+    tie_rule="truth", delay_r=0, R_eval=10000, eval_seed=54321, engine=None
 ):
     n = csr_graph.num_nodes
     sp_T = estimate_sp_engine(
         csr_graph, M_seeds, T_seeds,
         model_type=model_type, pM=pM, pT=pT, gamma_T=gamma_T, c_T=c_T, c_M=c_M,
-        tie_rule=tie_rule, delay_r=delay_r, R_runs=R_eval, base_seed=eval_seed
+        tie_rule=tie_rule, delay_r=delay_r, R_runs=R_eval, base_seed=eval_seed, engine=engine
     )
 
     vuln_list = list(vulnerable_nodes)

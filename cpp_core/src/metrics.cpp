@@ -1,11 +1,9 @@
 #include "../include/metrics.hpp"
+#include "../include/cascade.hpp"
 #include <algorithm>
 #include <numeric>
 #include <cmath>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+#include <limits>
 
 namespace fair_spread {
 
@@ -17,11 +15,11 @@ MetricSummary evaluate_metrics_cpp(
     const std::vector<float>& sp0,
     const std::vector<int>& vulnerable_nodes,
     const std::string& model_type,
-    float pM,
-    float pT,
-    float gamma_T,
-    float c_T,
-    float c_M,
+    double pM,
+    double pT,
+    double gamma_T,
+    double c_T,
+    double c_M,
     const std::string& tie_rule,
     int delay_r,
     int R_eval,
@@ -51,47 +49,44 @@ MetricSummary evaluate_metrics_cpp(
     for (int g : unique_groups) speed_acc_g[g] = 0.0;
     double speed_acc_overall = 0.0;
 
-#pragma omp parallel num_threads(num_threads > 0 ? num_threads : 4)
-    {
-        std::vector<int> local_inf(n, 0);
-        std::map<int, double> local_speed_g;
-        for (int g : unique_groups) local_speed_g[g] = 0.0;
-        double local_speed_overall = 0.0;
+    (void)gamma_T;
+    const bool is_wc = is_weighted_cascade(model_type);
+    const int tie_mode = tie_mode_from(tie_rule);
+    const int workers = resolve_threads(num_threads, R_eval);
 
-        std::vector<int8_t> state(n);
-        std::vector<int16_t> time_step(n);
+    struct Local {
+        std::vector<int> inf;
+        std::map<int, double> speed_g;
+        double speed_overall = 0.0;
+    };
+    std::vector<Local> locals(workers);
 
-#pragma omp for schedule(static)
-        for (int r = 0; r < R_eval; ++r) {
+    run_workers(workers, [&](int w, int nw) {
+        Local& L = locals[w];
+        L.inf.assign(n, 0);
+        for (int g : unique_groups) L.speed_g[g] = 0.0;
+        CascadeScratch scratch(n);
+        for (int r = w; r < R_eval; r += nw) {
             // Distinct RNG stream per run
-            FastRNG rng(eval_seed + static_cast<uint64_t>(r) * 982451653ULL);
-            simulate_single_cascade(
-                graph, M_seeds, T_seeds, model_type,
-                pM, pT, gamma_T, c_T, c_M, tie_rule, delay_r,
-                rng, state, time_step
-            );
-
-            for (int v = 0; v < n; ++v) {
-                if (state[v] == -1) local_inf[v]++;
-            }
-
-            // Compute speed for this run
+            uint64_t seed = eval_seed + static_cast<uint64_t>(r) * 982451653ULL;
+            simulate_cascade(graph, M_seeds, T_seeds, is_wc, pM, pT, c_T, c_M,
+                             tie_mode, delay_r, seed, scratch);
+            for (int v = 0; v < n; ++v) L.inf[v] += (scratch.state[v] == -1);
             for (int v : vulnerable_nodes) {
-                if (state[v] == 1) { // saved by truth
-                    int t_v = time_step[v];
+                if (scratch.state[v] == 1) {  // saved by truth
+                    int t_v = scratch.time_step[v];
                     double score = static_cast<double>(max_it - t_v + 1) / static_cast<double>(max_it);
-                    local_speed_g[group_labels[v]] += score;
-                    local_speed_overall += score;
+                    L.speed_g[group_labels[v]] += score;
+                    L.speed_overall += score;
                 }
             }
         }
+    });
 
-#pragma omp critical
-        {
-            for (int v = 0; v < n; ++v) infection_counts[v] += local_inf[v];
-            for (int g : unique_groups) speed_acc_g[g] += local_speed_g[g];
-            speed_acc_overall += local_speed_overall;
-        }
+    for (const Local& L : locals) {
+        for (int v = 0; v < n; ++v) infection_counts[v] += L.inf[v];
+        for (int g : unique_groups) speed_acc_g[g] += L.speed_g.at(g);
+        speed_acc_overall += L.speed_overall;
     }
 
     MetricSummary summary;
